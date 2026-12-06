@@ -211,6 +211,89 @@ struct EngineNetworkProxyTests {
         Self.expectOnlyProxiedConnects(proxy, to: origin.port)
     }
 
+    /// The held connection builds a session of its own for every (re)connect. It gets the list the
+    /// reader was opened with, so a reconnect after the list changed does not switch route.
+    @Test("A held connection takes the list it was given, not the current one")
+    func heldConnectionUsesTheListItWasGiven() async throws {
+        let total: Int64 = 512 * 1024
+        let origin = try #require(ThrottledOriginServer(totalSize: total, throttleUs: 0))
+        defer { origin.stop() }
+        let proxy = try #require(LoopbackSOCKS5Proxy())
+        defer { proxy.stop() }
+
+        let delegate = HeldRecorder()
+        // The engine's list is empty: only the reader's own list can reach this host name.
+        try await Self.withProxies([]) {
+            let connection = HeldSourceConnection(
+                url: try Self.url("/movie.bin", port: origin.port), offset: 0, extraHeaders: [:],
+                userAgent: "AetherEngine/test", label: "proxy-test",
+                proxyConfigurations: [try Self.socks(port: proxy.port)], delegate: delegate)
+            connection.start()
+            try await waitFor { delegate.ended }
+        }
+        #expect(delegate.endError == nil)
+        #expect(delegate.statuses == [206])
+        #expect(Int64(delegate.byteCount) == total)
+        Self.expectOnlyProxiedConnects(proxy, to: origin.port)
+    }
+
+    /// The same through a reader: its held connection is cut after the list was cleared, and the
+    /// connection that replaces it still goes through the proxy the reader opened on.
+    @Test("A reader that reconnects after the list was cleared stays on the route it opened on")
+    func reconnectKeepsTheRoute() async throws {
+        let total: Int64 = 256 * 1024 * 1024
+        // Further in than the reader's window, so the pump parks before it gets there and the cut
+        // can only come after the list has gone.
+        let cut: Int64 = 96 * 1024 * 1024
+        // Built outside `#require`: the macro takes the call apart, and the scripted response is not
+        // a `@Sendable` closure once it has been split into an argument.
+        let scripted = ThrottledOriginServer(
+            totalSize: total, throttleUs: 0,
+            respond: { _, offset, _ in offset == 0 ? .serveThenDrop(afterBytes: cut) : .serve206 })
+        let origin = try #require(scripted)
+        defer { origin.stop() }
+        let proxy = try #require(LoopbackSOCKS5Proxy())
+        defer { proxy.stop() }
+
+        let previous = EngineNetwork.proxyConfigurations
+        defer { EngineNetwork.proxyConfigurations = previous }
+        EngineNetwork.proxyConfigurations = [try Self.socks(port: proxy.port)]
+
+        let reader = AVIOReader(url: try Self.url("/movie.bin", port: origin.port), heldConnection: true)
+        defer { reader.markClosed(); reader.close() }
+        reader.playIntentProvider = { true }
+        let first = ReadResult()
+        let opened = runOnOwnThread {
+            do {
+                try reader.open()
+                first.set(Self.read(reader, count: 64 * 1024))
+            } catch {
+                first.fail(error)
+            }
+        }
+        try await waitFor { opened.isSet }
+        #expect(first.error == nil, "open failed: \(String(describing: first.error))")
+        #expect(first.bytes.count == 64 * 1024)
+        // The consumer has taken 64 KiB and the pump reads no further ahead than its window, so
+        // the connection cannot have reached the cut yet.
+        #expect(Int64(reader.windowDiagnostics.windowBytes) < cut / 2)
+
+        // The list goes away. Reading on takes the pump across the cut; what replaces the
+        // connection is a new session, for a host name only the proxy can reach.
+        EngineNetwork.proxyConfigurations = []
+        let wanted = Int(cut) + 16 * 1024 * 1024
+        let drained = ReadCount()
+        let done = runOnOwnThread { drained.set(Self.drain(reader, count: wanted)) }
+        // Bounded, because the bound is the assertion: a reader that reconnects without its proxy
+        // cannot resolve the host and never finishes. Measured at 20 s for the whole test.
+        let finished = try await waitFor(upTo: .seconds(90)) { done.isSet }
+        #expect(finished, "the drain did not finish: the reconnect did not reach the origin")
+        let asks = origin.requestLog.map { "\($0.start)-\($0.end.map(String.init) ?? "")" }
+        #expect(drained.value >= wanted, "the reader did not get past the cut: \(asks)")
+        #expect(origin.requestLog.contains { $0.start > 0 }, "the reader never reconnected past the cut: \(asks)")
+        Self.expectOnlyProxiedConnects(proxy, to: origin.port)
+    }
+
     @Test("A stream task arrives at the proxy as CONNECT, with no special case")
     func streamTaskGoesThroughTheProxy() async throws {
         let total: Int64 = 512 * 1024
@@ -361,6 +444,20 @@ struct EngineNetworkProxyTests {
     }
 
     /// Blocks: called on a thread of its own.
+    /// Reads `count` bytes and throws them away: how many arrived.
+    private static func drain(_ reader: AVIOReader, count: Int) -> Int {
+        let slice = 256 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: slice)
+        defer { buffer.deallocate() }
+        var got = 0
+        while got < count {
+            let n = reader.read(into: buffer, size: Int32(slice))
+            if n <= 0 { break }
+            got += Int(n)
+        }
+        return got
+    }
+
     private static func read(_ reader: AVIOReader, count: Int) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: count)
         var got = 0
@@ -373,6 +470,14 @@ struct EngineNetworkProxyTests {
         }
         return Array(bytes[..<got])
     }
+}
+
+/// How much a blocking drain on its own thread read.
+private final class ReadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = 0
+    func set(_ value: Int) { lock.withLock { _value = value } }
+    var value: Int { lock.withLock { _value } }
 }
 
 /// What a blocking read on its own thread came back with.

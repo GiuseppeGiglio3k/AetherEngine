@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// #377: the read path a host gets by asking for `LoadOptions.heldSourceConnection`.
 ///
@@ -103,6 +104,10 @@ final class HeldSourceConnection: @unchecked Sendable {
     /// Wire bytes read past the response head, still to be unframed.
     private var pending = Data()
 
+    /// AE#1196: the proxy list of the reader that owns this connection, as it stood when the reader
+    /// was opened. Nil reads `EngineNetwork.proxyConfigurations` when the connection opens.
+    private let proxyConfigurations: [ProxyConfiguration]?
+
     /// The URL this connection ended up talking to, redirects followed.
     private(set) var respondedBy: URL
 
@@ -113,7 +118,9 @@ final class HeldSourceConnection: @unchecked Sendable {
          label: String,
          generation: Int = 0,
          ticket: OriginRequestBudget.Ticket? = nil,
+         proxyConfigurations: [ProxyConfiguration]? = nil,
          delegate: HeldSourceConnectionDelegate) {
+        self.proxyConfigurations = proxyConfigurations
         self.respondedBy = url
         self.offset = offset
         self.extraHeaders = extraHeaders
@@ -228,7 +235,7 @@ final class HeldSourceConnection: @unchecked Sendable {
         configuration.timeoutIntervalForRequest = Self.readTimeout
         configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
         // AE#1196: a stream task follows the session's proxy configurations like a data task does.
-        let session = URLSession(configuration: EngineNetwork.configure(configuration),
+        let session = URLSession(configuration: EngineNetwork.configure(configuration, with: proxyConfigurations),
                                  delegate: EngineTLS.sessionDelegate,
                                  delegateQueue: AVIOReader.makePlaybackDelegateQueue())
         let task = session.streamTask(withHostName: host, port: port)

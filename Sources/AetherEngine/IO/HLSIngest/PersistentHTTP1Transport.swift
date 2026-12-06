@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// AE#732: the HLS VOD ingest's transport under `LoadOptions.heldSourceConnection`.
 ///
@@ -44,6 +45,10 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
     private var claims: [Origin: Claim] = [:]
     private var closed = false
     private var nextConnectionID = 0
+
+    /// AE#1196: the proxy list as it stood when this transport was built, for every connection it
+    /// opens later. A connection that is replaced after the list changed stays on the same route.
+    private let proxyConfigurations = EngineNetwork.proxyConfigurations
 
     init(label: String, readTimeout: TimeInterval = PersistentHTTP1Connection.defaultReadTimeout) {
         self.label = label
@@ -231,7 +236,8 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
     private func makeConnection(_ origin: Origin) -> PersistentHTTP1Connection {
         nextConnectionID += 1
         return PersistentHTTP1Connection(
-            origin: origin, label: "\(label)#\(nextConnectionID)", readTimeout: readTimeout)
+            origin: origin, label: "\(label)#\(nextConnectionID)", readTimeout: readTimeout,
+            proxyConfigurations: proxyConfigurations)
     }
 
     private func replaceClaim(_ origin: Origin, with connection: PersistentHTTP1Connection) {
@@ -581,10 +587,15 @@ final class PersistentHTTP1Connection: @unchecked Sendable {
     private var _requestCount = 0
     private var _lastUsed = Date.distantPast
 
-    init(origin: PersistentHTTP1Transport.Origin, label: String, readTimeout: TimeInterval = defaultReadTimeout) {
+    /// The proxy list of the transport that opened this connection; nil reads the current one.
+    private let proxyConfigurations: [ProxyConfiguration]?
+
+    init(origin: PersistentHTTP1Transport.Origin, label: String, readTimeout: TimeInterval = defaultReadTimeout,
+         proxyConfigurations: [ProxyConfiguration]? = nil) {
         self.origin = origin
         self.label = label
         self.readTimeout = readTimeout
+        self.proxyConfigurations = proxyConfigurations
     }
 
     var requestCount: Int { stateLock.withLock { _requestCount } }
@@ -737,7 +748,7 @@ final class PersistentHTTP1Connection: @unchecked Sendable {
         configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
         // AE#1196: a stream task follows the session's proxy configurations like a data task does.
         let session = URLSession(
-            configuration: EngineNetwork.configure(configuration),
+            configuration: EngineNetwork.configure(configuration, with: proxyConfigurations),
             delegate: EngineTLS.sessionDelegate, delegateQueue: nil)
         let task = session.streamTask(withHostName: origin.host, port: origin.port)
         self.session = session

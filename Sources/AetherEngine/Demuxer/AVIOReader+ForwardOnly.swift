@@ -221,7 +221,9 @@ extension AVIOReader {
         }
 
         let streamSession = URLSession(
-            configuration: Self.makeSessionConfig(longLived: true),
+            // The list this reader was opened with, not the current one: a restart of the
+            // download after a change stays on the reader's route (AE#1196).
+            configuration: Self.makeSessionConfig(longLived: true, proxies: sharedSessions.proxies),
             delegate: delegate,
             delegateQueue: AVIOReader.makePlaybackDelegateQueue()
         )

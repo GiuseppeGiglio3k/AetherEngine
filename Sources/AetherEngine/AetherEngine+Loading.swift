@@ -914,19 +914,21 @@ extension AetherEngine {
         let timelineOrigin = options.effectiveTimelineOrigin
         // AE#1196: read once, so the relay decision and the refusal below are about the same list.
         let proxied = EngineNetwork.proxies(originURL)
+        // The decision itself is `RemoteHLSStandInDecision`, pure and tested: this only acts on it.
+        let need = RemoteHLSStandInDecision.relayNeed(
+            proxied: proxied, hasTimelineOrigin: timelineOrigin != nil, mayNeedRelay: mayNeedRelay)
         // Nothing to stand in for, so the origin is never asked.
-        guard !tracks.isEmpty || mayNeedRelay || timelineOrigin != nil || proxied else { return nil }
+        guard !tracks.isEmpty || need != .never else { return nil }
         let needsRelay: Bool
-        if timelineOrigin != nil || proxied {
-            needsRelay = true
-        } else {
-            needsRelay = mayNeedRelay
-                ? await HLSOriginRelay.systemTrustRefuses(originURL, headers: options.httpHeaders)
-                : false
+        switch need {
+        case .always: needsRelay = true
+        case .never: needsRelay = false
+        case .ifSystemTrustRefuses:
+            needsRelay = await HLSOriginRelay.systemTrustRefuses(originURL, headers: options.httpHeaders)
         }
         try checkLoadCurrent(expectedGeneration)
-        guard !options.isLive || needsRelay else { return nil }
-        guard !tracks.isEmpty || needsRelay else { return nil }
+        guard RemoteHLSStandInDecision.mounts(
+            isLive: options.isLive, hasTracks: !tracks.isEmpty, needsRelay: needsRelay) else { return nil }
 
         let prepared = await RemoteHLSSubtitleProxy.prepare(
             originURL: originURL, tracks: tracks, httpHeaders: options.httpHeaders,
@@ -938,11 +940,9 @@ extension AetherEngine {
         if loadGeneration != expectedGeneration { prepared?.tearDown() }
         try checkLoadCurrent(expectedGeneration)
         guard let prepared else {
-            // Played from the origin, the stream would run on its own clock while the host reads
-            // item time: no picture of the item is better than one off by the origin.
-            if timelineOrigin != nil { throw AetherEngineError.timelineOriginRelayUnavailable }
-            // Never the origin URL: AVPlayer would fetch it without the host's proxy.
-            if proxied { throw AetherEngineError.proxiedOriginRelayUnavailable }
+            // Never the origin URL for a proxied origin: AVPlayer would fetch it without the proxy.
+            if let failure = RemoteHLSStandInDecision.failure(
+                whenUnavailable: proxied, hasTimelineOrigin: timelineOrigin != nil) { throw failure }
             return nil
         }
         remoteHLSSubtitleProxy = prepared

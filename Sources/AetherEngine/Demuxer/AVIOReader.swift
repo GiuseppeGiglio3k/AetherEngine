@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import os
 import AetherLibavformat
 import AetherLibavutil
@@ -136,7 +137,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// and unyielding, made the documented contract of `LoadOptions.maxConcurrentSourceRequests ==
     /// nil` ("counts but does not cap") false from the third concurrent long-lived read on. A
     /// declared ceiling is a lie for as long as a lower one is silent.
-    static func makeSessionConfig(longLived: Bool = false) -> URLSessionConfiguration {
+    static func makeSessionConfig(longLived: Bool = false,
+                                  proxies: [ProxyConfiguration]? = nil) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         if !longLived {
             config.timeoutIntervalForResource = 60
@@ -147,8 +149,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // No URLCache instance, kills the in-memory cache that the
         // long-lived-session fix from fef8ef4 was working around.
         config.urlCache = nil
-        // AE#1196: every session built from this configuration follows the host's proxy list.
-        return EngineNetwork.configure(config)
+        // AE#1196: every session built from this configuration follows the host's proxy list,
+        // the current one or, for a session an open reader builds later, the one it was opened with.
+        return EngineNetwork.configure(config, with: proxies)
     }
     var position: Int64 = 0
     private var fileSize: Int64 = -1
@@ -4473,6 +4476,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 label: label,
                 generation: generation,
                 ticket: ticket,
+                // The list this reader was opened with: a reconnect stays on its route (AE#1196).
+                proxyConfigurations: sharedSessions.proxies,
                 delegate: self
             )
         } else {
@@ -5244,25 +5249,42 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         return URLSession(configuration: EngineNetwork.configure(config), delegate: EngineTLS.sessionDelegate, delegateQueue: AVIOReader.makePlaybackDelegateQueue())
     }
 
-    /// AE#1196: the four process-wide sessions as they stood when this reader was built. They are
-    /// rebuilt when `EngineNetwork.proxyConfigurations` changes, and a reader that is already open
-    /// stays on the ones it started with: a film that is playing does not move to another route
-    /// between two of its ranges. The leases keep those sessions valid for as long as the reader
-    /// lives, since a task made on an invalidated session raises.
+    /// AE#1196: the four process-wide sessions as they stood when this reader was built, and the
+    /// proxy list they were built with. The sessions are rebuilt when
+    /// `EngineNetwork.proxyConfigurations` changes, and a reader that is already open stays on the
+    /// ones it started with: a film that is playing does not move to another route between two of
+    /// its ranges. The leases keep those sessions valid for as long as the reader lives, since a
+    /// task made on an invalidated session raises.
+    ///
+    /// `proxies` is for the sessions this reader builds itself later, one per connection: the
+    /// forward-only download and the held connection. They read it in place of the current list,
+    /// so a reconnect after the list changed stays on the route the reader opened on.
     struct SharedSessions {
         let probe: EngineNetwork.Lease
         let chunk: EngineNetwork.Lease
         let persistent: EngineNetwork.Lease
         let fragmentHeader: EngineNetwork.Lease
+        let proxies: [ProxyConfiguration]
 
         static func current() -> SharedSessions {
-            SharedSessions(probe: AVIOReader.probeSession.lease(),
-                           chunk: AVIOReader.chunkSession.lease(),
-                           persistent: AVIOReader.persistentSession.lease(),
-                           fragmentHeader: AVIOReader.fragmentHeaderSession.lease())
+            // The list and the four sessions have to be of one generation. A change that lands
+            // between the two reads is taken again; three changes in a row are not waited out.
+            var taken: SharedSessions?
+            for _ in 0..<3 {
+                let now = EngineNetwork.snapshot()
+                let sessions = SharedSessions(probe: AVIOReader.probeSession.lease(),
+                                              chunk: AVIOReader.chunkSession.lease(),
+                                              persistent: AVIOReader.persistentSession.lease(),
+                                              fragmentHeader: AVIOReader.fragmentHeaderSession.lease(),
+                                              proxies: now.configurations)
+                taken = sessions
+                if [sessions.probe, sessions.chunk, sessions.persistent, sessions.fragmentHeader]
+                    .allSatisfy({ $0.generation == now.generation }) { break }
+            }
+            return taken!
         }
     }
-    private let sharedSessions = SharedSessions.current()
+    let sharedSessions = SharedSessions.current()
 
     /// Audit DMX-5: where a 206 says its body starts, when that is not where it was asked to.
     /// Every ranged path here places the body at the REQUESTED offset, so a 206 aligned to an

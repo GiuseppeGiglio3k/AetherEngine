@@ -20,11 +20,14 @@ public enum EngineNetwork {
     /// so with `ProxyConfiguration.matchDomains` and `excludedDomains`: a host name outside
     /// `matchDomains` is fetched directly, and that includes one a redirect or a playlist names.
     ///
-    /// **Read when a session is built.** A change applies from the next `load`: a source that is
-    /// already open keeps the sessions it was opened with, the process-wide ones included, and
-    /// tasks in flight finish where they started. Whatever opens the source again (a reload at the
-    /// current position, a live reopen) reads the list again, so set it before the load it is
-    /// meant for and leave it alone while that item plays.
+    /// **Read when a source is opened.** A change applies from the next `load`. A source that is
+    /// already open stays on the list it was opened with: its reader keeps the process-wide
+    /// sessions it started on, and hands that list to every session it builds later for a
+    /// reconnect (the forward-only download, a held connection, the persistent HLS transport).
+    /// Tasks in flight finish where they started. Whatever opens the source AGAIN reads the list
+    /// again (a reload at the current position, a live reopen, an audio track switch that
+    /// rebuilds the session), so set it before the load it is meant for and leave it alone while
+    /// that item plays.
     ///
     /// **Set a new list for a change.** A `ProxyConfiguration` is a struct whose copies share
     /// their state (docs/measurements.md), so editing one that was handed over reaches into the
@@ -65,11 +68,21 @@ public enum EngineNetwork {
         return _generation
     }
 
+    /// The list together with the count it belongs to, read in one go.
+    static func snapshot() -> (configurations: [ProxyConfiguration], generation: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        return (_configurations, _generation)
+    }
+
     /// Puts the list on a configuration a session is about to be built from. With an empty list the
     /// configuration is returned untouched, which is what keeps the default byte for byte what it was.
+    ///
+    /// `list`: the list to use in place of the current one. A reader hands in the list it was
+    /// opened with, so a session it builds for a reconnect is on the same route as its first.
     @discardableResult
-    static func configure(_ configuration: URLSessionConfiguration) -> URLSessionConfiguration {
-        let configurations = proxyConfigurations
+    static func configure(_ configuration: URLSessionConfiguration,
+                          with list: [ProxyConfiguration]? = nil) -> URLSessionConfiguration {
+        let configurations = list ?? proxyConfigurations
         if !configurations.isEmpty { configuration.proxyConfigurations = configurations }
         return configuration
     }
